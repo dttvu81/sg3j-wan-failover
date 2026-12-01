@@ -23,7 +23,7 @@ jobs:
       PRIMARY_IP: ${{ secrets.PRIMARY_IP }}
       BACKUP_IP: ${{ secrets.BACKUP_IP }}
       CHECK_HOST: ${{ secrets.CHECK_HOST }}
-      DRY_RUN: "true"
+      DRY_RUN: "false"
 
     steps:
       - name: SG3J WAN Health Check
