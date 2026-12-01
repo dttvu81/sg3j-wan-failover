@@ -1,0 +1,237 @@
+name: SG3J Auto WAN Failover V1.0
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '2-59/5 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sg3j-wan-failover
+  cancel-in-progress: false
+
+jobs:
+  wan-failover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    env:
+      DUCKDNS_TOKEN: ${{ secrets.DUCKDNS_TOKEN }}
+      DUCKDNS_DOMAIN: ${{ secrets.DUCKDNS_DOMAIN }}
+      PRIMARY_IP: ${{ secrets.PRIMARY_IP }}
+      BACKUP_IP: ${{ secrets.BACKUP_IP }}
+      CHECK_HOST: ${{ secrets.CHECK_HOST }}
+      DRY_RUN: "true"
+
+    steps:
+      - name: SG3J WAN Health Check
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import time
+          import socket
+          import ipaddress
+          import subprocess
+          import urllib.parse
+          import urllib.request
+
+          print("===== SG3J AUTO WAN FAILOVER V1.0 =====")
+
+          required = [
+              "DUCKDNS_TOKEN",
+              "DUCKDNS_DOMAIN",
+              "PRIMARY_IP",
+              "BACKUP_IP",
+              "CHECK_HOST"
+          ]
+
+          for name in required:
+              if not os.environ.get(name):
+                  raise SystemExit("MISSING_SECRET: " + name)
+
+          token = os.environ["DUCKDNS_TOKEN"]
+          domain = os.environ["DUCKDNS_DOMAIN"]
+          primary = os.environ["PRIMARY_IP"]
+          backup = os.environ["BACKUP_IP"]
+          host = os.environ["CHECK_HOST"]
+          dry_run = os.environ["DRY_RUN"].lower() != "false"
+
+          ipaddress.IPv4Address(primary)
+          ipaddress.IPv4Address(backup)
+
+          if primary == backup:
+              raise SystemExit("INVALID_IP_CONFIGURATION")
+
+          if not re.fullmatch(r"[a-zA-Z0-9.-]+", host):
+              raise SystemExit("INVALID_CHECK_HOST")
+
+          if not re.fullmatch(r"[a-zA-Z0-9-]+", domain):
+              raise SystemExit("INVALID_DUCKDNS_DOMAIN")
+
+          print("CONFIG_VALIDATION: PASS")
+          print("DRY_RUN:", dry_run)
+
+          def check_once(ip):
+              try:
+                  result = subprocess.run(
+                      [
+                          "curl",
+                          "-sS",
+                          "--noproxy", "*",
+                          "--connect-timeout", "5",
+                          "--max-time", "10",
+                          "--resolve", f"{host}:443:{ip}",
+                          "-D", "-",
+                          "-o", "/dev/null",
+                          f"https://{host}/"
+                      ],
+                      capture_output=True,
+                      text=True,
+                      timeout=15
+                  )
+
+                  if result.returncode != 0:
+                      return False
+
+                  headers = result.stdout
+
+                  status_ok = bool(
+                      re.search(
+                          r"^HTTP/\S+\s+302\b",
+                          headers,
+                          re.MULTILINE
+                      )
+                  )
+
+                  redirect_ok = bool(
+                      re.search(
+                          r"^Location:\s*/sso/frappe/start\?",
+                          headers,
+                          re.IGNORECASE | re.MULTILINE
+                      )
+                  )
+
+                  return status_ok and redirect_ok
+
+              except Exception:
+                  return False
+
+          def check_wan(ip, label):
+              results = []
+
+              for attempt in range(1, 4):
+                  ok = check_once(ip)
+                  results.append(ok)
+
+                  print(
+                      f"{label}_CHECK_{attempt}:",
+                      "PASS" if ok else "FAIL"
+                  )
+
+                  if attempt < 3:
+                      time.sleep(3)
+
+              if all(results):
+                  return "UP"
+
+              if not any(results):
+                  return "DOWN"
+
+              return "UNSTABLE"
+
+          primary_status = check_wan(primary, "VIETTEL")
+          backup_status = check_wan(backup, "VNPT")
+
+          print("VIETTEL_STATUS:", primary_status)
+          print("VNPT_STATUS:", backup_status)
+
+          try:
+              current_ips = set(
+                  item[4][0]
+                  for item in socket.getaddrinfo(
+                      domain + ".duckdns.org",
+                      None,
+                      socket.AF_INET
+                  )
+              )
+          except Exception:
+              print("DNS_RESOLUTION: FAIL")
+              print("DNS_UPDATE: SKIPPED")
+              raise SystemExit(1)
+
+          if len(current_ips) != 1:
+              print("DNS_STATE: UNEXPECTED")
+              print("DNS_UPDATE: SKIPPED")
+              raise SystemExit(1)
+
+          current = next(iter(current_ips))
+
+          if current == primary:
+              print("CURRENT_DNS: VIETTEL")
+          elif current == backup:
+              print("CURRENT_DNS: VNPT")
+          else:
+              print("CURRENT_DNS: UNKNOWN")
+              print("DNS_UPDATE: SKIPPED")
+              raise SystemExit(1)
+
+          if primary_status == "UP":
+              target = primary
+              selected = "VIETTEL"
+
+          elif (
+              primary_status == "DOWN"
+              and backup_status == "UP"
+          ):
+              target = backup
+              selected = "VNPT"
+
+          else:
+              print("WAN_STATE: UNSTABLE_OR_UNAVAILABLE")
+              print("DNS_UPDATE: SKIPPED")
+              raise SystemExit(1)
+
+          print("SELECTED_WAN:", selected)
+
+          if current == target:
+              print("DNS_UPDATE: NOT_REQUIRED")
+              print("FINAL_STATUS: PASS")
+              raise SystemExit(0)
+
+          if dry_run:
+              print("DNS_UPDATE: BLOCKED_BY_DRY_RUN")
+              print("FINAL_STATUS: PASS")
+              raise SystemExit(0)
+
+          params = urllib.parse.urlencode({
+              "domains": domain,
+              "token": token,
+              "ip": target
+          })
+
+          try:
+              url = "https://www.duckdns.org/update?" + params
+
+              with urllib.request.urlopen(
+                  url,
+                  timeout=15
+              ) as response:
+                  body = response.read().decode().strip()
+
+              if body != "OK":
+                  raise RuntimeError("UPDATE_REJECTED")
+
+              print("DUCKDNS_API: PASS")
+              print("DNS_UPDATE: ACCEPTED")
+              print("FINAL_STATUS: PASS")
+
+          except Exception:
+              print("DUCKDNS_API: FAIL")
+              print("FINAL_STATUS: FAIL")
+              raise SystemExit(1)
+
+          PY
